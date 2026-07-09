@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-多模态拼音眼动输入系统（P-CR 集成版）
+多模态拼音眼动输入系统
 
-变化：
-1. 不再启动 eye_tracker_window / 旧 EyeProc；
-2. /dev/video20 由 PCRUIController 独占，CameraPanel 显示眼动调试画面；
-3. P-CR 映射坐标直接驱动 EyeWheel；
-4. C 键启动 8 点“轮盘分区外围”校准，空格采样，X 取消。
+方案切换（在 config.py 中设置 PCR_SCHEME）：
+  "scheme1"  → P-CR 方案一：17 点标定 + EMG/EEG 确认
+  "scheme2"  → P-CR 方案二：4 点方向控制 + 眼动确认
+  "nn_gaze"  → 方案三：YuNet + L2CS-Net ONNX 神经网络注视估计
+
+快捷键（所有方案通用）：
+  C      → 启动校准
+  Space  → 确认当前校准点
+  X      → 取消校准
+  R      → ROI 框选（仅 P-CR 方案有效）
+  T/Enter → 终端模拟触发
+  Q      → 退出
 """
 
 import sys
@@ -75,8 +82,6 @@ def main():
     q_llm_res = mp.Queue(Config.Q_LLM_RES)
     stop_event = mp.Event()
 
-    # 注意：不再启动 CameraProc 或旧 EyeProc。
-    # /dev/video20 被 P-CR UI 控制器独占，避免两个进程同时占用同一个 V4L2 设备。
     emg_proc = mp.Process(
         target=emg_process_main,
         args=(q_emg_raw, q_emg_rms, q_emg_fft, q_emg_result, q_coord_to_emg, stop_event),
@@ -96,7 +101,8 @@ def main():
         name="LLMProc", daemon=True,
     )
 
-    print("[Main] 启动 EMG / EEG / LLM 子进程；P-CR 将在主 UI 内启动。")
+    scheme = getattr(Config, "PCR_SCHEME", "scheme1")
+    print(f"[Main] 启动 EMG / EEG / LLM 子进程；眼动方案: {scheme}")
     for proc in (emg_proc, eeg_proc, llm_proc):
         proc.start()
         print(f"  {proc.name:<12} PID={proc.pid}")
@@ -113,15 +119,36 @@ def main():
     window.activateWindow()
     window.set_ws_status(True)
 
-    # 眼动视频流细条窗口（屏幕最左侧，不抢焦点）
+    # 眼动视频流细条窗口（屏幕左下角，不抢焦点）
+    # nn_gaze 方案将视频流显示在主窗口左下角 CameraPanel，不需要独立弹窗。
     eye_win = EyeStreamWindow()
-    eye_win.show()
+    if scheme != "nn_gaze":
+        eye_win.show()
 
     def on_pcr_gaze(x, y):
         put_latest(q_coord_to_emg, (round(x, 1), round(y, 1)))
 
-    scheme = getattr(Config, "PCR_SCHEME", "scheme1")
-    if scheme == "scheme2":
+    # ------------------------------------------------------------------ #
+    #  眼动方案实例化（三路分支）                                          #
+    # ------------------------------------------------------------------ #
+    if scheme == "nn_gaze":
+        print("[Main] 方案三：NN Gaze（YuNet + L2CS-Net ONNX）")
+        from nn_gaze_controller import NNGazeController
+        pcr = NNGazeController(
+            window=window,
+            eye_window=None,   # 不使用弹窗，视频直接推送到主窗口 cam_panel
+            device=Config.PCR_DEVICE,
+            width=Config.PCR_WIDTH,
+            height=Config.PCR_HEIGHT,
+            mirror=getattr(Config, "NN_GAZE_MIRROR", True),
+            gaze_model=getattr(Config, "NN_GAZE_MODEL", "fast"),
+            input_size=getattr(Config, "NN_GAZE_INPUT_SIZE", 448),
+            calibration_path=getattr(Config, "NN_GAZE_CALIBRATION_FILE",
+                                     "eye/nn_gaze_calibration.npz"),
+            samples_per_point=getattr(Config, "NN_GAZE_SAMPLES_PER_POINT", 12),
+            gaze_callback=on_pcr_gaze,
+        )
+    elif scheme == "scheme2":
         print("[Main] P-CR 方案二：4 点方向控制 + 眼动确认")
         pcr = PCRScheme2Controller(
             window=window,
@@ -155,24 +182,20 @@ def main():
             samples_per_point=Config.PCR_CALIBRATION_SAMPLES,
             gaze_callback=on_pcr_gaze,
         )
+
     window.set_pcr_controller(pcr)
     pcr.start()
 
     # ------------------------------------------------------------------ #
-    #  终端模拟触发：在终端按 Enter / T 键即模拟一次 trigger_click()       #
-    #  使用 Qt 信号槽（跨线程 QueuedConnection），无需 invokeMethod。      #
-    #  - Enter / T  -> 进入当前焦点的子轮盘（与 EMG/EEG 触发等价）        #
-    #  - Q          -> 优雅退出程序                                        #
+    #  终端模拟触发                                                        #
     # ------------------------------------------------------------------ #
-
-    # 桥接对象：在子线程发射信号 -> Qt 自动在主线程调用槽
     class _TriggerBridge(QObject):
-        do_trigger = Signal()      # 触发轮盘点击
-        do_quit    = Signal()      # 退出程序
+        do_trigger = Signal()
+        do_quit    = Signal()
 
     _bridge = _TriggerBridge()
-    _bridge.do_trigger.connect(window.trigger_click)          # 主线程槽
-    _bridge.do_quit.connect(QApplication.instance().quit)     # 主线程槽
+    _bridge.do_trigger.connect(window.trigger_click)
+    _bridge.do_quit.connect(QApplication.instance().quit)
 
     def _terminal_trigger_loop(bridge, stop_ev):
         import select as _sel
@@ -187,7 +210,7 @@ def main():
                     continue
                 ch = sys.stdin.read(1)
                 if ch in ("\r", "\n", "t", "T"):
-                    bridge.do_trigger.emit()   # 信号跨线程，Qt 自动切换到主线程
+                    bridge.do_trigger.emit()
                     focus = window.focus_text.text() if hasattr(window, "focus_text") else "?"
                     print(f"\r[SimTrigger] 触发 -> 焦点: {focus}          ", flush=True)
                 elif ch in ("q", "Q"):
@@ -209,7 +232,9 @@ def main():
     )
     trigger_thread.start()
 
-
+    # ------------------------------------------------------------------ #
+    #  生命体征模拟                                                        #
+    # ------------------------------------------------------------------ #
     t_val = [0.0]
     def update_vitals():
         t_val[0] += 0.1
@@ -221,11 +246,13 @@ def main():
         )
 
     vitals_timer = QTimer()
-    vitals_timer.setTimerType(Qt.TimerType.CoarseTimer)   # 500ms 不需要高精度
+    vitals_timer.setTimerType(Qt.TimerType.CoarseTimer)
     vitals_timer.timeout.connect(update_vitals)
     vitals_timer.start(500)
 
-    # 方案二同时支持眼动确认（看顶部保持）和 EMG/EEG 触发，两者均可激活
+    # ------------------------------------------------------------------ #
+    #  EMG / EEG / LLM 队列轮询                                           #
+    # ------------------------------------------------------------------ #
     last_trigger_time = 0.0
     def poll_queues():
         nonlocal last_trigger_time
@@ -275,9 +302,9 @@ def main():
             window._on_ai_response(responses[-1])
 
     poll_timer = QTimer()
-    poll_timer.setTimerType(Qt.TimerType.PreciseTimer)    # 60fps 精确计时
+    poll_timer.setTimerType(Qt.TimerType.PreciseTimer)
     poll_timer.timeout.connect(poll_queues)
-    poll_timer.start(16)   # ~62.5fps（原 50ms/20fps）
+    poll_timer.start(16)   # ~62.5fps
 
     ret = app.exec()
 

@@ -485,8 +485,35 @@ class MainWindow(QMainWindow):
             self.eye_wheel.trigger_click()
         
     def set_camera_frame(self, frame_data):
-        """视频流已迁移到 EyeStreamWindow，CameraPanel 保留为空显示区域。"""
+        """兼容旧接口（bytes），不做处理。"""
         pass
+
+    def push_camera_qimage(self, qimage) -> None:
+        """
+        将 QImage 帧推送到左下角 CameraPanel（nn_gaze 方案使用）。
+        依次尝试 CameraPanel 可能具有的显示接口，兼容不同实现。
+        """
+        try:
+            cp = self.cam_panel
+            if hasattr(cp, 'display_frame'):
+                cp.display_frame(qimage)
+            elif hasattr(cp, 'set_frame'):
+                cp.set_frame(qimage)
+            elif hasattr(cp, 'update_frame'):
+                cp.update_frame(qimage)
+            elif hasattr(cp, 'setPixmap'):
+                from PySide6.QtGui import QPixmap
+                from PySide6.QtCore import Qt as _Qt
+                w = cp.width() or 320
+                h = cp.height() or 240
+                pix = QPixmap.fromImage(qimage).scaled(
+                    w, h,
+                    _Qt.AspectRatioMode.KeepAspectRatio,
+                    _Qt.TransformationMode.FastTransformation,
+                )
+                cp.setPixmap(pix)
+        except Exception:
+            pass
         
     def set_vitals(self, hr=None, spo2=None, temp=None, delay=None):
         if hr is not None:

@@ -27,7 +27,7 @@ class Config:
     # ==========================================
     # 交互控制模式与触发参数
     # ==========================================
-    ENABLE_EMG_CONTROL = True   # 是否启用肌电控制 (True/False)
+    ENABLE_EMG_CONTROL = False   # 是否启用肌电控制 (True/False)
     ENABLE_EEG_CONTROL = False   # 是否启用脑电控制 (True/False)
     TRIGGER_THRESHOLD = 0.8     # 随机森林模型输出概率大于此值时认为触发成功
     TRIGGER_COOLDOWN = 1.0      # 两次触发之间的冷却时间限制 (秒)
@@ -47,64 +47,64 @@ class Config:
     # 摄像头启动延迟（秒）
     # ==========================================
     EYE_CAMERA_STARTUP_DELAY = 3.0  # 眼动摄像头启动前等待时间
-    
 
     # ==========================================
-    # P-CR 眼动追踪（集成到主 UI）
+    # 眼动摄像头设备（所有方案共用）
     # ==========================================
-    # 注意：/dev/video20 由 P-CR UI 控制器独占，CameraProc 不再启动，避免抢占设备。
-    PCR_DEVICE = "/dev/video21"
+    # 注意：/dev/video20 由眼动控制器独占，CameraProc 不再启动，避免抢占设备。
+    PCR_DEVICE = "/dev/video20"
     PCR_WIDTH = 640
     PCR_HEIGHT = 480
     PCR_MIRROR = False
     PCR_FPS = 120
 
-    # 新的“轮盘分区标定”文件。第一次会回退读取 eye/pcr_calibration.npz 中的 ROI。
+    # P-CR 标定文件（方案一专用）
     PCR_WHEEL_CALIBRATION_FILE = "eye/pcr_wheel_calibration.npz"
     PCR_LEGACY_CALIBRATION_FILE = "eye/pcr_calibration.npz"
-
-    # 每一个轮盘分区校准点的有效 P-CR 帧数（30 FPS 下约 0.8 秒）
     PCR_CALIBRATION_SAMPLES = 24
 
     # ==========================================
-    # P-CR 交互方案选择
+    # 眼动追踪方案选择
     # ==========================================
-    #   "scheme1" = 方案一：17 点标定，凝视位置直接吸附到轮盘扇区，
-    #               由 EMG/EEG 触发确认（原有方案）。
-    #   "scheme2" = 方案二：4 点标定的方向控制模式，
-    #               看中间→暂停，看左→逆时针，看右→顺时针，
-    #               看顶部保持一段时间→确认（默认开启眼动确认）。
-    PCR_SCHEME = "scheme2"
+    #   "scheme1"  = P-CR 方案一：17 点标定 + EMG/EEG 确认（原有方案）
+    #   "scheme2"  = P-CR 方案二：4 点标定方向控制 + 眼动确认
+    #   "nn_gaze"  = 方案三：YuNet + L2CS-Net ONNX 神经网络注视估计
+    #                8 点多项式校准 → 扇区吸附
+    #                K1 实测: FaceDet ~20ms / GazeNet ~500ms / UI 30fps 流畅
+    PCR_SCHEME = "nn_gaze"
 
     # ----- 方案二专用参数 -----
-    # 方案二标定文件（与方案一分开存放，避免互相覆盖）
     PCR_SCHEME2_CALIBRATION_FILE = "eye/pcr_scheme2_calibration.npz"
-
-    # 方案二每个方向标定点的采样帧数（手动按空格，每按一次记 1 帧）
     PCR_SCHEME2_SAMPLES = 12
+    PCR_S2_LEFT_EXTRA  = 120
+    PCR_S2_RIGHT_EXTRA = 120
+    PCR_S2_TOP_Y       = 0
+    PCR_S2_CENTER_MARGIN = 2.0
+    PCR_S2_ROTATE_SPEED = 1.2
+    PCR_S2_CONFIRM_HOLD = 4.0
+    PCR_S2_CONFIRM_COOLDOWN = 1.5
 
-    # 4 个标定点在 EyeWheel 局部坐标系（640×640）中的目标位置。
-    #   中间：轮盘圆心
-    #   左：  轮盘最左侧再向左 LEFT_EXTRA 像素
-    #   右：  轮盘最右侧再向右 RIGHT_EXTRA 像素
-    #   顶：  整个 UI 最顶部（用 y≈0 表示抬头看屏幕顶端）
-    PCR_S2_LEFT_EXTRA  = 120     # 左点相对轮盘左缘再向左的距离（像素）
-    PCR_S2_RIGHT_EXTRA = 120     # 右点相对轮盘右缘再向右的距离（像素）
-    PCR_S2_TOP_Y       = 0       # 顶点的 y 坐标（EyeWheel 局部坐标，越小越靠上）
+    # ==========================================
+    # NN Gaze 方案三专用参数
+    # ==========================================
+    # 模型选择：
+    #   "fast"     → mobileone_s0_gaze.onnx（5MB，推理更快，精度略低）
+    #   "accurate" → resnet34_gaze.onnx（82MB，精度更高，推理较慢）
+    NN_GAZE_MODEL = "fast"
 
-    # 方向判定：当前凝视向量与 4 个标定向量做最近邻分类。
-    # 死区——分类为"中间"时，焦点完全不动（一个区间内都不动）。
-    # 这里的"中间余量"指：当最近邻是中点，或与中点距离比次近邻接近到一定比例时，判为暂停。
-    PCR_S2_CENTER_MARGIN = 1.25  # 次近距离 / 中点距离 < 此值时仍判为"中间"（越大死区越大）
+    # 推理输入分辨率（默认 448 = 模型原始尺寸，无需修改 ONNX graph）
+    # 改为 224 可获得约 4× 推理加速，但需要 pip install onnx
+    NN_GAZE_INPUT_SIZE = 448
 
-    # 旋转速度：每秒转过的"扇区数"（EyeWheel 主菜单 8 扇区 → 每扇区 45°）。
-    # 喂给 EyeWheel 的虚拟凝视坐标会以此角速度绕圆心旋转。
-    PCR_S2_ROTATE_SPEED = 1.2    # 扇区/秒，越大转得越快
+    # 校准文件（与 P-CR 分开存放，互不覆盖）
+    NN_GAZE_CALIBRATION_FILE = "eye/nn_gaze_calibration.npz"
 
-    # 确认：持续注视顶部点累计多少秒触发一次 trigger_click()。
-    PCR_S2_CONFIRM_HOLD = 1.2    # 秒
-    # 确认后冷却时间，防止连发。
-    PCR_S2_CONFIRM_COOLDOWN = 1.5  # 秒
+    # 每个校准点的采样帧数（UI tick 30fps 填充，按空格确认时取 median）
+    # 12 帧 ≈ 保持稳定 0.4 秒即可按空格确认
+    NN_GAZE_SAMPLES_PER_POINT = 12
+
+    # 是否镜像翻转摄像头画面（摄像头正对用户时通常需要翻转）
+    NN_GAZE_MIRROR = True
 
     # 队列尺寸配置
     Q_FRAME = 4
